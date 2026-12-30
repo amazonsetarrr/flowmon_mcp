@@ -16,6 +16,8 @@ from ._helpers import (
     call_flowmon,
     call_flowmon_with_headers,
     normalize_flowmon_time,
+    parse_int_id,
+    validate_path_segment,
 )
 
 
@@ -28,6 +30,9 @@ def _build_ads_search(
     event_type: str | None = None,
     filter_id: int | None = None,
     perspective_id: int | None = None,
+    priorities: list[int] | None = None,
+    ip_role: str | None = None,
+    min_events: int | None = None,
 ) -> dict[str, Any] | None:
     search: dict[str, Any] = {}
     if from_time is not None:
@@ -44,6 +49,12 @@ def _build_ads_search(
         search["filter"] = filter_id
     if perspective_id is not None:
         search["perspective"] = perspective_id
+    if priorities is not None:
+        search["priority"] = priorities
+    if ip_role is not None:
+        search["ipRole"] = ip_role
+    if min_events is not None:
+        search["minEvents"] = min_events
     return search or None
 
 
@@ -54,18 +65,27 @@ async def _fetch_ads_endpoint(
     *,
     async_mode: bool,
 ) -> tuple[Any, Any]:
+    req_params = dict(params)
     if async_mode:
-        params["async"] = 1
-    data, headers = await call_flowmon_with_headers(client, "GET", path, params=params)
+        req_params["async"] = 1
+    data, headers = await call_flowmon_with_headers(client, "GET", path, params=req_params)
     if async_mode and isinstance(data, dict) and "id" in data:
+        result_id = parse_int_id(data["id"])
+        if result_id is None:
+            raise ToolError(f"ADS async endpoint returned non-integer result id: {data['id']!r}")
         try:
-            return await client.poll_ads_result(int(data["id"]))
+            return await client.poll_ads_result(result_id)
         except (FlowmonError, FlowmonConfigError) as exc:
             raise ToolError(str(exc)) from exc
     return data, headers
 
 
-def register_ads_tools(mcp: MCPServer, client: FlowmonClient) -> None:
+def register_ads_tools(
+    mcp: MCPServer,
+    client: FlowmonClient,
+    *,
+    read_only: bool = False,
+) -> None:
     """Register Flowmon ADS and IDS tools on the MCP server."""
 
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
@@ -137,18 +157,20 @@ def register_ads_tools(mcp: MCPServer, client: FlowmonClient) -> None:
         )
         return data if isinstance(data, dict) else {"event": data}
 
-    @mcp.tool(annotations=WRITE_ANNOTATIONS)
-    async def flowmon_add_ads_event_comment(event_id: int, comment: str) -> dict[str, Any]:
-        """Add an analyst triage comment to a Flowmon ADS event."""
-        if not comment.strip():
-            raise ToolError("Comment must not be empty")
-        data = await call_flowmon(
-            client,
-            "POST",
-            "/rest/ads/v1/event/add-comment",
-            params={"id": event_id, "comment": comment},
-        )
-        return data if isinstance(data, dict) else {"result": data}
+    if not read_only:
+
+        @mcp.tool(annotations=WRITE_ANNOTATIONS)
+        async def flowmon_add_ads_event_comment(event_id: int, comment: str) -> dict[str, Any]:
+            """Add an analyst triage comment to a Flowmon ADS event."""
+            if not comment.strip():
+                raise ToolError("Comment must not be empty")
+            data = await call_flowmon(
+                client,
+                "POST",
+                "/rest/ads/v1/event/add-comment",
+                params={"id": event_id, "comment": comment},
+            )
+            return data if isinstance(data, dict) else {"result": data}
 
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     async def flowmon_get_ads_events_by_mitre(
@@ -235,24 +257,19 @@ def register_ads_tools(mcp: MCPServer, client: FlowmonClient) -> None:
         async_mode: bool = False,
     ) -> list[Any]:
         """Get ADS event counts aggregated by host (`As Source` and `As Target`)."""
-        search: dict[str, Any] = {}
-        if from_time is not None:
-            search["from"] = normalize_flowmon_time(from_time)
-        if to_time is not None:
-            search["to"] = normalize_flowmon_time(to_time)
-        if perspective_id is not None:
-            search["perspective"] = perspective_id
-        if priorities is not None:
-            search["priority"] = priorities
-        if ip_role is not None:
-            search["ipRole"] = ip_role
-        if min_events is not None:
-            search["minEvents"] = min_events
+        search = _build_ads_search(
+            from_time=from_time,
+            to_time=to_time,
+            perspective_id=perspective_id,
+            priorities=priorities,
+            ip_role=ip_role,
+            min_events=min_events,
+        )
 
         data, _ = await _fetch_ads_endpoint(
             client,
             "/rest/ads/v1/events/by-hosts-summary",
-            {"search": search or None, "limit": limit},
+            {"search": search, "limit": limit},
             async_mode=async_mode,
         )
         return as_list(data)
@@ -266,21 +283,18 @@ def register_ads_tools(mcp: MCPServer, client: FlowmonClient) -> None:
         priorities: list[int] | None = None,
     ) -> list[Any]:
         """Get ADS event counts by type for a specific host IP address."""
-        search: dict[str, Any] = {}
-        if from_time is not None:
-            search["from"] = normalize_flowmon_time(from_time)
-        if to_time is not None:
-            search["to"] = normalize_flowmon_time(to_time)
-        if perspective_id is not None:
-            search["perspective"] = perspective_id
-        if priorities is not None:
-            search["priority"] = priorities
+        search = _build_ads_search(
+            from_time=from_time,
+            to_time=to_time,
+            perspective_id=perspective_id,
+            priorities=priorities,
+        )
 
         data = await call_flowmon(
             client,
             "GET",
             "/rest/ads/v1/events/for-host-by-type",
-            params={"ip": ip, "search": search or None},
+            params={"ip": ip, "search": search},
         )
         return as_list(data)
 
@@ -326,5 +340,6 @@ def register_ads_tools(mcp: MCPServer, client: FlowmonClient) -> None:
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     async def flowmon_get_ids_event(event_id: str) -> dict[str, Any]:
         """Get a specific Flowmon IDS event by ID."""
-        data = await call_flowmon(client, "GET", f"/rest/ids/v1/events/{event_id}")
+        safe_id = validate_path_segment(event_id, "event_id")
+        data = await call_flowmon(client, "GET", f"/rest/ids/v1/events/{safe_id}")
         return data if isinstance(data, dict) else {"event": data}

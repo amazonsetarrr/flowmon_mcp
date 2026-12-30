@@ -2,12 +2,28 @@
 
 from __future__ import annotations
 
+import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
 
 class FlowmonConfigError(ValueError):
     """Raised when required Flowmon configuration is missing or invalid."""
+
+
+def parse_bool(raw: str | None, *, default: bool = False, name: str = "value") -> bool:
+    """Parse a boolean environment variable string."""
+    if raw is None or raw.strip() == "":
+        return default
+    normalized = raw.strip().lower()
+    if normalized in {"true", "1", "yes", "on"}:
+        return True
+    if normalized in {"false", "0", "no", "off"}:
+        return False
+    raise FlowmonConfigError(
+        f"{name} must be a boolean (true/false, 1/0, yes/no, on/off), got {raw!r}"
+    )
 
 
 def _parse_verify_ssl(raw: str | None) -> bool | str:
@@ -28,9 +44,14 @@ def _parse_positive_float(raw: str | None, default: float, name: str) -> float:
         value = float(raw)
     except ValueError as exc:
         raise FlowmonConfigError(f"{name} must be a positive number, got {raw!r}") from exc
-    if value <= 0:
-        raise FlowmonConfigError(f"{name} must be > 0, got {value}")
+    if not math.isfinite(value) or value <= 0:
+        raise FlowmonConfigError(f"{name} must be a finite number > 0, got {value}")
     return value
+
+
+def _validate_positive_finite(value: float, name: str) -> None:
+    if not math.isfinite(value) or value <= 0:
+        raise FlowmonConfigError(f"{name} must be a finite number > 0, got {value}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,18 +60,21 @@ class FlowmonSettings:
 
     base_url: str
     username: str
-    password: str
+    password: str = field(repr=False)
     client_id: str = "invea-tech"
     verify_ssl: bool | str = True
     timeout: float = 30.0
     poll_interval: float = 1.0
     poll_timeout: float = 60.0
+    read_only: bool = False
 
     def __post_init__(self) -> None:
         cleaned_url = self.base_url.strip().rstrip("/")
-        if not (cleaned_url.startswith("https://") or cleaned_url.startswith("http://")):
+        parsed = urlsplit(cleaned_url)
+        if parsed.scheme not in {"https", "http"} or not parsed.netloc:
             raise FlowmonConfigError(
-                "FLOWMON_URL must start with https:// or http:// (e.g. https://flowmon.example.com)"
+                "FLOWMON_URL must be a valid https:// or http:// URL "
+                "(e.g. https://flowmon.example.com)"
             )
         object.__setattr__(self, "base_url", cleaned_url)
         if not self.username.strip():
@@ -59,6 +83,9 @@ class FlowmonSettings:
             raise FlowmonConfigError("FLOWMON_PASSWORD must not be empty")
         if not self.client_id.strip():
             raise FlowmonConfigError("FLOWMON_CLIENT_ID must not be empty")
+        _validate_positive_finite(self.timeout, "FLOWMON_TIMEOUT")
+        _validate_positive_finite(self.poll_interval, "FLOWMON_POLL_INTERVAL")
+        _validate_positive_finite(self.poll_timeout, "FLOWMON_POLL_TIMEOUT")
 
     @classmethod
     def from_env(cls) -> FlowmonSettings:
@@ -82,11 +109,14 @@ class FlowmonSettings:
                 + ". Set FLOWMON_URL, FLOWMON_USERNAME, and FLOWMON_PASSWORD."
             )
 
+        raw_client_id = os.environ.get("FLOWMON_CLIENT_ID")
+        client_id = "invea-tech" if raw_client_id is None or raw_client_id == "" else raw_client_id
+
         return cls(
             base_url=base_url,
             username=username,
             password=password,
-            client_id=os.environ.get("FLOWMON_CLIENT_ID", "invea-tech").strip() or "invea-tech",
+            client_id=client_id.strip(),
             verify_ssl=_parse_verify_ssl(os.environ.get("FLOWMON_VERIFY_SSL")),
             timeout=_parse_positive_float(
                 os.environ.get("FLOWMON_TIMEOUT"), 30.0, "FLOWMON_TIMEOUT"
@@ -96,5 +126,10 @@ class FlowmonSettings:
             ),
             poll_timeout=_parse_positive_float(
                 os.environ.get("FLOWMON_POLL_TIMEOUT"), 60.0, "FLOWMON_POLL_TIMEOUT"
+            ),
+            read_only=parse_bool(
+                os.environ.get("FLOWMON_READ_ONLY"),
+                default=False,
+                name="FLOWMON_READ_ONLY",
             ),
         )

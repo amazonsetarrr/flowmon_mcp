@@ -22,13 +22,14 @@ uv sync
 export FLOWMON_URL="https://your-flowmon-appliance"
 export FLOWMON_USERNAME="your-username"
 export FLOWMON_PASSWORD="your-password"
-export FLOWMON_VERIFY_SSL="false"   # only for self-signed certificates
+# export FLOWMON_VERIFY_SSL="/path/to/ca-bundle.pem"  # or "false" only for self-signed lab certs
+# export FLOWMON_READ_ONLY="true"                     # optional: disable write tools & non-GET
 
 # 4. Run (stdio transport)
 uv run flowmon-mcp
 ```
 
-Tip: use a dedicated, least-privilege Flowmon account. The server can create packet captures and add ADS comments, so a read-only account is safest.
+Tip: use a dedicated, least-privilege Flowmon account. You can also set `FLOWMON_READ_ONLY=true` (or pass `--read-only`) to omit mutating tools (`flowmon_add_ads_event_comment`, `flowmon_create_fpi_recording`) and restrict `flowmon_api_request` to `GET`.
 
 ### Add to Claude Desktop / Cursor
 
@@ -44,12 +45,14 @@ Add this to your MCP client configuration (use the absolute path to your clone):
         "FLOWMON_URL": "https://flowmon.example.com",
         "FLOWMON_USERNAME": "api_user",
         "FLOWMON_PASSWORD": "your-password",
-        "FLOWMON_VERIFY_SSL": "false"
+        "FLOWMON_READ_ONLY": "true"
       }
     }
   }
 }
 ```
+
+(If your appliance uses a self-signed certificate, prefer setting `"FLOWMON_VERIFY_SSL": "/path/to/ca.pem"`; use `"false"` only in isolated test environments.)
 
 ## Features
 
@@ -76,35 +79,19 @@ Add this to your MCP client configuration (use the absolute path to your clone):
 | `FLOWMON_TIMEOUT` | No | `30.0` | HTTP request timeout in seconds |
 | `FLOWMON_POLL_INTERVAL` | No | `1.0` | Async query polling interval in seconds |
 | `FLOWMON_POLL_TIMEOUT` | No | `60.0` | Async query polling timeout in seconds |
+| `FLOWMON_READ_ONLY` | No | `false` | When `true`, omits write tools and restricts `flowmon_api_request` to `GET` |
 
 ## Other ways to run
 
 ```bash
 # stdio transport (default, for Claude Desktop / Cursor / CLI MCP clients)
-uv run --directory /path/to/flowmon_mcp flowmon-mcp
+uv run --directory /path/to/flowmon_mcp flowmon-mcp --read-only
 
-# Streamable HTTP transport
+# Streamable HTTP transport (loopback only unless behind an authenticating proxy)
 uv run --directory /path/to/flowmon_mcp flowmon-mcp --transport streamable-http --host 127.0.0.1 --port 8000
 ```
 
-### Example MCP Client Configuration
-
-```json
-{
-  "mcpServers": {
-    "progress-flowmon": {
-      "command": "uv",
-      "args": ["run", "--directory", "/path/to/flowmon_mcp", "flowmon-mcp"],
-      "env": {
-        "FLOWMON_URL": "https://flowmon.example.com",
-        "FLOWMON_USERNAME": "api_user",
-        "FLOWMON_PASSWORD": "your-password",
-        "FLOWMON_VERIFY_SSL": "false"
-      }
-    }
-  }
-}
-```
+> **Security note:** `flowmon-mcp` does not implement MCP-level authentication. Keep `--host` on loopback (`127.0.0.1`/`::1`) or place it behind an authenticating reverse proxy before exposing it on a network.
 
 ## Development & Tests
 

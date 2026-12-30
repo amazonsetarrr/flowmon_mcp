@@ -331,3 +331,172 @@ async def test_ads_ids_fmd_fpi_and_generic_tools(
             )
     finally:
         await client.aclose()
+
+
+async def test_all_documented_tools_registered(
+    mock_flowmon: tuple[list[Any], FlowmonClient],
+) -> None:
+    _, client = mock_flowmon
+    server = create_server(client=client)
+    try:
+        tools = await server.list_tools()
+        assert len(tools) == 36
+    finally:
+        await client.aclose()
+
+
+async def test_read_only_mode_omits_write_tools_and_blocks_non_get(
+    mock_flowmon: tuple[list[Any], FlowmonClient],
+) -> None:
+    _, client = mock_flowmon
+    server = create_server(client=client, read_only=True)
+    try:
+        names = {t.name for t in await server.list_tools()}
+        assert "flowmon_add_ads_event_comment" not in names
+        assert "flowmon_create_fpi_recording" not in names
+        assert "flowmon_api_request" in names
+
+        ok = _extract_json(
+            await server.call_tool(
+                "flowmon_api_request", {"method": "GET", "path": "/rest/version"}
+            )
+        )
+        assert ok["data"] == {"version": "13.01.02"}
+
+        with pytest.raises(ToolError, match="read-only"):
+            await server.call_tool(
+                "flowmon_api_request", {"method": "DELETE", "path": "/rest/fpi/recordings/11"}
+            )
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "/rest/%2e%2e/resources/oauth/token",
+        "/rest/%252e%252e/resources/oauth/token",
+        "/rest/version?foo=bar",
+        "/rest/version#frag",
+        "/rest/..\\resources/oauth/token",
+        "https://evil.example/rest/version",
+        "/rest/",
+    ],
+)
+async def test_generic_api_rejects_traversal_and_query_paths(
+    mock_flowmon: tuple[list[Any], FlowmonClient],
+    bad_path: str,
+) -> None:
+    _, client = mock_flowmon
+    server = create_server(client=client)
+    try:
+        with pytest.raises(ToolError):
+            await server.call_tool(
+                "flowmon_api_request", {"method": "GET", "path": bad_path}
+            )
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize("bad_id", ["../methods", "a/b", "id?x=1", "id#frag", "%2e%2e", "  "])
+async def test_path_segment_validation_blocks_injection(
+    mock_flowmon: tuple[list[Any], FlowmonClient],
+    bad_id: str,
+) -> None:
+    _, client = mock_flowmon
+    server = create_server(client=client)
+    try:
+        with pytest.raises(ToolError):
+            await server.call_tool("flowmon_get_ids_event", {"event_id": bad_id})
+        with pytest.raises(ToolError):
+            await server.call_tool("flowmon_get_widget_data", {"widget_id": bad_id})
+    finally:
+        await client.aclose()
+
+
+async def test_fmc_partial_limit_and_fpi_validation(
+    mock_flowmon: tuple[list[Any], FlowmonClient],
+) -> None:
+    _, client = mock_flowmon
+    server = create_server(client=client)
+    try:
+        with pytest.raises(ToolError, match="limit_column, limit_operator, and limit_value"):
+            await server.call_tool(
+                "flowmon_query_statistics",
+                {
+                    "from_time": "2026-06-01 10:00",
+                    "to_time": "2026-06-01 12:00",
+                    "profile": "all",
+                    "limit_column": "bytes",
+                },
+            )
+
+        with pytest.raises(ToolError, match="Recording name"):
+            await server.call_tool(
+                "flowmon_create_fpi_recording",
+                {
+                    "name": "   ",
+                    "start_time": "2026-06-01T10:00:00",
+                    "stop_time": "2026-06-01T10:15:00",
+                    "probes": [2],
+                    "rules": ["ip 10.0.0.1"],
+                },
+            )
+
+        with pytest.raises(ToolError, match="stop_time must be after start_time"):
+            await server.call_tool(
+                "flowmon_create_fpi_recording",
+                {
+                    "name": "Bad Window",
+                    "start_time": "2026-06-01T10:15:00",
+                    "stop_time": "2026-06-01T10:00:00",
+                    "probes": [2],
+                    "rules": ["ip 10.0.0.1"],
+                },
+            )
+    finally:
+        await client.aclose()
+
+
+def test_normalize_flowmon_time_converts_tz_aware_to_utc() -> None:
+    from flowmon_mcp.tools._helpers import normalize_flowmon_time
+
+    assert normalize_flowmon_time("2026-06-01T10:00:00+08:00") == "2026-06-01 02:00"
+    assert normalize_flowmon_time("2026-06-01T10:00:00z", include_seconds=True) == (
+        "2026-06-01 10:00:00"
+    )
+    assert normalize_flowmon_time("2026-06-01 10:00") == "2026-06-01 10:00"
+
+
+async def test_investigate_host_prompt_splits_source_and_target(
+    mock_flowmon: tuple[list[Any], FlowmonClient],
+) -> None:
+    _, client = mock_flowmon
+    server = create_server(client=client)
+    try:
+        prompt = await server.get_prompt(
+            "investigate_host",
+            {"ip": "10.0.0.9", "from_time": "2026-06-01 00:00", "to_time": "2026-06-01 12:00"},
+        )
+        text = prompt.messages[0].content.text
+        assert "separately with sources=['10.0.0.9'] and with targets=['10.0.0.9']" in text
+    finally:
+        await client.aclose()
+
+
+async def test_resource_translates_flowmon_errors() -> None:
+    from mcp.server.mcpserver.exceptions import ResourceError
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/resources/oauth/token":
+            return httpx.Response(200, json={"access_token": "tok", "expires_in": 600})
+        return httpx.Response(500, json={"message": "appliance error"})
+
+    settings = FlowmonSettings(base_url="https://flowmon.test", username="u", password="p")
+    client = FlowmonClient(settings, transport=httpx.MockTransport(handler))
+    server = create_server(client=client)
+    try:
+        with pytest.raises(ResourceError, match="appliance error"):
+            await server.read_resource("flowmon://version")
+    finally:
+        await client.aclose()

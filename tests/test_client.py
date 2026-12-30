@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from urllib.parse import parse_qs
@@ -199,5 +200,134 @@ async def test_poll_fmc_and_ads_results() -> None:
         ads_rows, headers = await client.poll_ads_result(77)
         assert ads_rows == [{"id": 999, "type": "PORTSCAN"}]
         assert headers["X-FM-TotalCount"] == "1"
+    finally:
+        await client.aclose()
+
+
+async def test_concurrent_401_refreshes_only_once() -> None:
+    refresh_calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal refresh_calls
+        if request.url.path == "/resources/oauth/token":
+            body = parse_qs(request.content.decode())
+            if body["grant_type"] == ["password"]:
+                return httpx.Response(
+                    200,
+                    json={"access_token": "tok-old", "expires_in": 600, "refresh_token": "ref-1"},
+                )
+            refresh_calls += 1
+            await asyncio.sleep(0.02)
+            return httpx.Response(
+                200,
+                json={"access_token": "tok-new", "expires_in": 600, "refresh_token": "ref-2"},
+            )
+        if request.headers["Authorization"] == "Bearer tok-old":
+            await asyncio.sleep(0.01)
+            return httpx.Response(401, json={"error": "expired"})
+        return httpx.Response(200, json={"ok": True})
+
+    client = FlowmonClient(_settings(), transport=httpx.MockTransport(handler))
+    try:
+        # Warm initial token so both concurrent requests start with tok-old.
+        await client._ensure_token()
+        results = await asyncio.gather(
+            client.request("GET", "/rest/version"),
+            client.request("GET", "/rest/version"),
+        )
+        assert results == [{"ok": True}, {"ok": True}]
+        assert refresh_calls == 1
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        ["not", "a", "dict"],
+        {"access_token": "tok", "expires_in": "invalid"},
+        {"access_token": "tok", "expires_in": -5},
+    ],
+)
+async def test_malformed_oauth_payload_raises_auth_error(payload: object) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=payload)
+
+    client = FlowmonClient(_settings(), transport=httpx.MockTransport(handler))
+    try:
+        with pytest.raises(FlowmonAuthError):
+            await client.request("GET", "/rest/version")
+    finally:
+        await client.aclose()
+
+
+async def test_short_lived_token_is_not_immediately_expired() -> None:
+    token_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal token_calls
+        if request.url.path == "/resources/oauth/token":
+            token_calls += 1
+            return httpx.Response(200, json={"access_token": "tok-short", "expires_in": 10})
+        return httpx.Response(200, json={"ok": True})
+
+    client = FlowmonClient(_settings(), transport=httpx.MockTransport(handler))
+    try:
+        await client.request("GET", "/rest/version")
+        await client.request("GET", "/rest/version")
+        assert token_calls == 1
+    finally:
+        await client.aclose()
+
+
+async def test_poll_fmc_string_id_and_error_propagation() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        if request.url.path == "/resources/oauth/token":
+            return httpx.Response(200, json={"access_token": "tok", "expires_in": 600})
+        if request.url.path == "/rest/fmc/analysis/results/42":
+            calls += 1
+            if calls == 1:
+                return httpx.Response(204)
+            return httpx.Response(200, json=[{"ok": True}])
+        if request.url.path == "/rest/fmc/analysis/results":
+            return httpx.Response(200, json=[{"id": "42", "state": 0}])
+        return httpx.Response(404)
+
+    client = FlowmonClient(_settings(), transport=httpx.MockTransport(handler))
+    try:
+        rows = await client.poll_fmc_result(42)
+        assert rows == [{"ok": True}]
+        assert calls == 2
+    finally:
+        await client.aclose()
+
+    def error_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/resources/oauth/token":
+            return httpx.Response(200, json={"access_token": "tok", "expires_in": 600})
+        if request.url.path == "/rest/fmc/analysis/results/99":
+            return httpx.Response(204)
+        return httpx.Response(500, json={"message": "db down"})
+
+    err_client = FlowmonClient(_settings(), transport=httpx.MockTransport(error_handler))
+    try:
+        with pytest.raises(FlowmonAPIError, match="db down"):
+            await err_client.poll_fmc_result(99)
+    finally:
+        await err_client.aclose()
+
+
+async def test_poll_timeout_raises_408() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/resources/oauth/token":
+            return httpx.Response(200, json={"access_token": "tok", "expires_in": 600})
+        return httpx.Response(202)
+
+    client = FlowmonClient(_settings(), transport=httpx.MockTransport(handler))
+    try:
+        with pytest.raises(FlowmonAPIError, match="HTTP 408"):
+            await client.poll_ads_result(1, poll_interval=0.01, poll_timeout=0.03)
     finally:
         await client.aclose()

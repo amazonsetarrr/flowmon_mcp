@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from collections.abc import Sequence
 
 from .client import FlowmonClient
@@ -10,6 +11,8 @@ from .config import FlowmonSettings
 from .server import create_server
 
 __all__ = ["FlowmonClient", "FlowmonSettings", "create_server", "main"]
+
+_LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -41,9 +44,27 @@ def main(argv: Sequence[str] | None = None) -> None:
         default="INFO",
         help="Logging verbosity (default: INFO).",
     )
+    parser.add_argument(
+        "--read-only",
+        action="store_true",
+        default=None,
+        help=(
+            "Disable mutating tools and restrict flowmon_api_request to GET "
+            "(also configurable via FLOWMON_READ_ONLY=true)."
+        ),
+    )
 
     args = parser.parse_args(argv)
-    server = create_server(log_level=args.log_level)
+    if args.transport != "stdio" and args.host not in _LOOPBACK_HOSTS:
+        print(
+            f"WARNING: Binding flowmon-mcp ({args.transport}) on non-loopback host "
+            f"{args.host!r} without authentication exposes configured Flowmon credentials "
+            "to any reachable client. Place it behind an authenticating reverse proxy "
+            "and consider --read-only.",
+            file=sys.stderr,
+        )
+
+    server = create_server(log_level=args.log_level, read_only=args.read_only)
 
     if args.transport == "stdio":
         server.run(transport="stdio")

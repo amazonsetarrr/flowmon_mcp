@@ -8,15 +8,26 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from ..client import FlowmonClient
-from ._helpers import FLEXIBLE_API_ANNOTATIONS, call_flowmon
+from ._helpers import (
+    FLEXIBLE_API_ANNOTATIONS,
+    READ_ONLY_ANNOTATIONS,
+    call_flowmon,
+    validate_rest_path,
+)
 
 _ALLOWED_METHODS = {"GET", "POST", "PUT", "PATCH", "DELETE"}
 
 
-def register_generic_tools(mcp: MCPServer, client: FlowmonClient) -> None:
+def register_generic_tools(
+    mcp: MCPServer,
+    client: FlowmonClient,
+    *,
+    read_only: bool = False,
+) -> None:
     """Register the generic Flowmon REST API escape-hatch tool."""
+    annotations = READ_ONLY_ANNOTATIONS if read_only else FLEXIBLE_API_ANNOTATIONS
 
-    @mcp.tool(annotations=FLEXIBLE_API_ANNOTATIONS)
+    @mcp.tool(annotations=annotations)
     async def flowmon_api_request(
         method: Literal["GET", "POST", "PUT", "PATCH", "DELETE"],
         path: str,
@@ -30,12 +41,12 @@ def register_generic_tools(mcp: MCPServer, client: FlowmonClient) -> None:
         upper_method = method.upper()
         if upper_method not in _ALLOWED_METHODS:
             raise ToolError(f"Unsupported HTTP method: {method}")
-
-        normalized = path.strip()
-        if not normalized.startswith("/rest/") or ".." in normalized:
+        if read_only and upper_method != "GET":
             raise ToolError(
-                "Path must start with '/rest/' and must not contain path traversal segments ('..')."
+                "Server is running in read-only mode; only GET requests are permitted."
             )
+
+        normalized = validate_rest_path(path)
 
         data = await call_flowmon(
             client,

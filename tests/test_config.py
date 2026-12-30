@@ -59,3 +59,63 @@ def test_invalid_timeout_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
 
     with pytest.raises(FlowmonConfigError, match="FLOWMON_TIMEOUT"):
         FlowmonSettings.from_env()
+
+
+def test_password_masked_in_repr() -> None:
+    settings = FlowmonSettings(
+        base_url="https://flowmon.local",
+        username="u",
+        password="super-secret",
+    )
+    assert "super-secret" not in repr(settings)
+
+
+def test_url_without_host_rejected() -> None:
+    with pytest.raises(FlowmonConfigError, match="valid https://"):
+        FlowmonSettings(base_url="https://", username="u", password="p")
+
+
+@pytest.mark.parametrize("bad_value", ["nan", "inf", "-inf", "0"])
+def test_non_finite_or_zero_timeout_rejected(
+    monkeypatch: pytest.MonkeyPatch, bad_value: str
+) -> None:
+    monkeypatch.setenv("FLOWMON_URL", "https://flowmon.local")
+    monkeypatch.setenv("FLOWMON_USERNAME", "u")
+    monkeypatch.setenv("FLOWMON_PASSWORD", "p")
+    monkeypatch.setenv("FLOWMON_TIMEOUT", bad_value)
+
+    with pytest.raises(FlowmonConfigError, match="FLOWMON_TIMEOUT"):
+        FlowmonSettings.from_env()
+
+
+def test_direct_settings_validates_positive_finite_fields() -> None:
+    with pytest.raises(FlowmonConfigError, match="FLOWMON_POLL_INTERVAL"):
+        FlowmonSettings(
+            base_url="https://flowmon.local",
+            username="u",
+            password="p",
+            poll_interval=float("nan"),
+        )
+
+
+def test_whitespace_client_id_rejected_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FLOWMON_URL", "https://flowmon.local")
+    monkeypatch.setenv("FLOWMON_USERNAME", "u")
+    monkeypatch.setenv("FLOWMON_PASSWORD", "p")
+    monkeypatch.setenv("FLOWMON_CLIENT_ID", "   ")
+
+    with pytest.raises(FlowmonConfigError, match="FLOWMON_CLIENT_ID"):
+        FlowmonSettings.from_env()
+
+
+def test_read_only_env_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FLOWMON_URL", "https://flowmon.local")
+    monkeypatch.setenv("FLOWMON_USERNAME", "u")
+    monkeypatch.setenv("FLOWMON_PASSWORD", "p")
+    monkeypatch.setenv("FLOWMON_READ_ONLY", "true")
+
+    assert FlowmonSettings.from_env().read_only is True
+
+    monkeypatch.setenv("FLOWMON_READ_ONLY", "maybe")
+    with pytest.raises(FlowmonConfigError, match="FLOWMON_READ_ONLY"):
+        FlowmonSettings.from_env()
