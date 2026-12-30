@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+import posixpath
+from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import quote, unquote, urlsplit
 
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
@@ -33,8 +35,88 @@ FLEXIBLE_API_ANNOTATIONS = ToolAnnotations(
 )
 
 
+def _decode_fully(value: str) -> str:
+    """Repeatedly URL-decode until stable (capped to guard against excessive nesting)."""
+    current = value
+    for _ in range(3):
+        decoded = unquote(current)
+        if decoded == current:
+            return decoded
+        current = decoded
+    return current
+
+
+def validate_rest_path(path: str) -> str:
+    """Validate that `path` stays strictly under `/rest/` without query, fragment, or traversal."""
+    normalized = path.strip()
+    if not normalized or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in normalized):
+        raise ToolError("Path must be a non-empty '/rest/...' path without control characters.")
+    if "\\" in normalized:
+        raise ToolError("Path must not contain backslashes.")
+
+    parsed = urlsplit(normalized)
+    if parsed.scheme or parsed.netloc:
+        raise ToolError("Path must be relative and start with '/rest/'.")
+    if parsed.query or parsed.fragment or "?" in normalized or "#" in normalized:
+        raise ToolError(
+            "Path must not contain query strings or fragments; pass query arguments via 'params'."
+        )
+    if not parsed.path.startswith("/rest/"):
+        raise ToolError("Path must start with '/rest/'.")
+
+    decoded = _decode_fully(parsed.path)
+    if "\\" in decoded or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in decoded):
+        raise ToolError("Path contains disallowed characters after URL decoding.")
+    segments = decoded.split("/")
+    if ".." in segments:
+        raise ToolError("Path must not contain path traversal segments ('..').")
+    resolved = posixpath.normpath(decoded)
+    if resolved != "/rest" and not resolved.startswith("/rest/"):
+        raise ToolError("Path must stay within '/rest/'.")
+    if resolved == "/rest":
+        raise ToolError("Path must target an endpoint under '/rest/'.")
+    return parsed.path
+
+
+def validate_path_segment(value: str, name: str) -> str:
+    """Validate a single URL path segment and return its percent-encoded form."""
+    if not value or not value.strip():
+        raise ToolError(f"{name} must not be empty.")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ToolError(f"{name} must not contain control characters.")
+    decoded = _decode_fully(value)
+    if (
+        "/" in value
+        or "\\" in value
+        or "?" in value
+        or "#" in value
+        or value in {".", ".."}
+        or "/" in decoded
+        or "\\" in decoded
+        or "?" in decoded
+        or "#" in decoded
+        or decoded in {".", ".."}
+    ):
+        raise ToolError(f"{name} contains invalid path characters: {value!r}")
+    return quote(value, safe="")
+
+
+def parse_int_id(raw_id: Any) -> int | None:
+    """Safely convert an API job/result ID to `int`, rejecting booleans and non-numeric values."""
+    if raw_id is None or isinstance(raw_id, bool):
+        return None
+    try:
+        return int(raw_id)
+    except (TypeError, ValueError):
+        return None
+
+
 def normalize_flowmon_time(value: str, *, include_seconds: bool = False) -> str:
-    """Normalize ISO-8601 or Flowmon timestamps into Flowmon's `YYYY-MM-DD HH:MM[:SS]` format."""
+    """Normalize ISO-8601 or Flowmon timestamps into Flowmon's `YYYY-MM-DD HH:MM[:SS]` format.
+
+    Timezone-aware ISO-8601 timestamps (including `Z`) are converted to UTC before formatting.
+    Naive timestamps are preserved as given.
+    """
     text = value.strip()
     if not text:
         raise ToolError("Timestamp must not be empty")
@@ -48,12 +130,14 @@ def normalize_flowmon_time(value: str, *, include_seconds: bool = False) -> str:
         except ValueError:
             pass
 
-    iso_candidate = text[:-1] + "+00:00" if text.endswith("Z") else text
+    iso_candidate = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
     try:
         dt = datetime.fromisoformat(iso_candidate)
-        return dt.strftime(fmt)
     except ValueError:
         return text
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(UTC)
+    return dt.strftime(fmt)
 
 
 async def call_flowmon(

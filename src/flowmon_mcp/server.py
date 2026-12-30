@@ -3,14 +3,26 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as pkg_version
+from typing import Literal
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ResourceError
 
-from .client import FlowmonClient
-from .config import FlowmonSettings
+from .client import FlowmonClient, FlowmonError
+from .config import FlowmonConfigError, FlowmonSettings, parse_bool
 from .tools import register_all_tools
+
+LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+
+try:
+    _PACKAGE_VERSION = pkg_version("flowmon-mcp")
+except PackageNotFoundError:  # pragma: no cover
+    _PACKAGE_VERSION = "0.1.0"
 
 _INSTRUCTIONS = """
 MCP server for Progress Flowmon (Flowmon OS / FCC, FMC, ADS/IDS, FMD, and FPI).
@@ -29,15 +41,35 @@ Typical workflows:
 """.strip()
 
 
+def _resolve_read_only(
+    read_only: bool | None,
+    settings: FlowmonSettings | None,
+    client: FlowmonClient | None,
+) -> bool:
+    if read_only is not None:
+        return read_only
+    if settings is not None:
+        return settings.read_only
+    if client is not None and client.configured_read_only is not None:
+        return client.configured_read_only
+    return parse_bool(
+        os.environ.get("FLOWMON_READ_ONLY"),
+        default=False,
+        name="FLOWMON_READ_ONLY",
+    )
+
+
 def create_server(
     client: FlowmonClient | None = None,
     settings: FlowmonSettings | None = None,
     *,
-    log_level: str = "INFO",
+    log_level: LogLevel = "INFO",
+    read_only: bool | None = None,
 ) -> MCPServer:
     """Create and configure a Progress Flowmon MCPServer instance."""
     owned_client = client is None
     flowmon_client = client or FlowmonClient(settings)
+    effective_read_only = _resolve_read_only(read_only, settings, client)
 
     @asynccontextmanager
     async def lifespan(_server: MCPServer) -> AsyncIterator[dict[str, FlowmonClient]]:
@@ -55,12 +87,12 @@ def create_server(
             "ADS/IDS security anomalies, FMD dashboards, and FPI packet captures."
         ),
         instructions=_INSTRUCTIONS,
-        version="0.1.0",
+        version=_PACKAGE_VERSION,
         lifespan=lifespan,
-        log_level=log_level,  # type: ignore[arg-type]
+        log_level=log_level,
     )
 
-    register_all_tools(mcp, flowmon_client)
+    register_all_tools(mcp, flowmon_client, read_only=effective_read_only)
     _register_resources(mcp, flowmon_client)
     _register_prompts(mcp)
     return mcp
@@ -76,7 +108,10 @@ def _register_resources(mcp: MCPServer, client: FlowmonClient) -> None:
         mime_type="application/json",
     )
     async def flowmon_methods_resource() -> str:
-        data = await client.request("GET", "/rest/methods")
+        try:
+            data = await client.request("GET", "/rest/methods")
+        except (FlowmonError, FlowmonConfigError) as exc:
+            raise ResourceError(str(exc)) from exc
         return json.dumps(data, indent=2)
 
     @mcp.resource(
@@ -86,7 +121,10 @@ def _register_resources(mcp: MCPServer, client: FlowmonClient) -> None:
         mime_type="application/json",
     )
     async def flowmon_version_resource() -> str:
-        data = await client.request("GET", "/rest/version")
+        try:
+            data = await client.request("GET", "/rest/version")
+        except (FlowmonError, FlowmonConfigError) as exc:
+            raise ResourceError(str(exc)) from exc
         return json.dumps(data, indent=2)
 
 
@@ -101,9 +139,10 @@ def _register_prompts(mcp: MCPServer) -> None:
         return (
             f"Investigate host {ip} in Progress Flowmon between {from_time} and {to_time}:\n"
             f"1. Call `flowmon_get_ads_host_events_by_type` for ip={ip}.\n"
-            f"2. Call `flowmon_list_ads_events` with sources=[{ip!r}] "
-            f"and targets=[{ip!r}].\n"
-            f"3. Call `flowmon_list_ids_events` for src_ip={ip} and dst_ip={ip}.\n"
+            f"2. Call `flowmon_list_ads_events` separately with sources=[{ip!r}] "
+            f"and with targets=[{ip!r}] (do not combine both filters in one call, "
+            f"since combining them only matches self-traffic).\n"
+            f"3. Call `flowmon_list_ids_events` separately for src_ip={ip} and dst_ip={ip}.\n"
             f"4. List FMC profiles via `flowmon_list_profiles`, then run `flowmon_query_flows` "
             f"with filter_expr='host {ip}' to inspect top connections, ports, and byte volumes.\n"
             f"Summarize findings, severity, MITRE ATT&CK tactics, and recommended containment."

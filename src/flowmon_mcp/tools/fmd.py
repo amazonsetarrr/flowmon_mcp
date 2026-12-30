@@ -7,7 +7,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 
 from ..client import FlowmonClient
-from ._helpers import READ_ONLY_ANNOTATIONS, as_list, call_flowmon
+from ._helpers import READ_ONLY_ANNOTATIONS, as_list, call_flowmon, validate_path_segment
 
 
 def register_fmd_tools(mcp: MCPServer, client: FlowmonClient) -> None:
@@ -34,7 +34,8 @@ def register_fmd_tools(mcp: MCPServer, client: FlowmonClient) -> None:
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     async def flowmon_get_widget_data(widget_id: str) -> dict[str, Any]:
         """Fetch live display data for a specific Flowmon FMD widget ID."""
-        data = await call_flowmon(client, "GET", f"/rest/fmd/overview/widgets/{widget_id}")
+        safe_id = validate_path_segment(widget_id, "widget_id")
+        data = await call_flowmon(client, "GET", f"/rest/fmd/overview/widgets/{safe_id}")
         return data if isinstance(data, dict) else {"widget": data}
 
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)

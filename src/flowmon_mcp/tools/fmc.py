@@ -9,7 +9,37 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from ..client import FlowmonClient, FlowmonError
 from ..config import FlowmonConfigError
-from ._helpers import READ_ONLY_ANNOTATIONS, as_list, call_flowmon, normalize_flowmon_time
+from ._helpers import (
+    READ_ONLY_ANNOTATIONS,
+    as_list,
+    call_flowmon,
+    normalize_flowmon_time,
+    parse_int_id,
+)
+
+
+async def _submit_and_poll_fmc(
+    client: FlowmonClient,
+    path: str,
+    body: dict[str, Any],
+    *,
+    wait_for_result: bool,
+) -> dict[str, Any]:
+    created = await call_flowmon(client, "POST", path, json_body=body)
+    if not isinstance(created, dict) or "id" not in created:
+        return {"raw_response": created}
+
+    result_id = parse_int_id(created["id"])
+    if result_id is None:
+        return {"raw_response": created}
+    if not wait_for_result:
+        return {"result_id": result_id, "status": "submitted"}
+
+    try:
+        rows = await client.poll_fmc_result(result_id)
+    except (FlowmonError, FlowmonConfigError) as exc:
+        raise ToolError(str(exc)) from exc
+    return {"result_id": result_id, "rows": as_list(rows)}
 
 
 def register_fmc_tools(mcp: MCPServer, client: FlowmonClient) -> None:
@@ -114,19 +144,9 @@ def register_fmc_tools(mcp: MCPServer, client: FlowmonClient) -> None:
         if output is not None:
             body["output"] = output
 
-        created = await call_flowmon(client, "POST", "/rest/fmc/analysis/flows", json_body=body)
-        if not isinstance(created, dict) or "id" not in created:
-            return {"raw_response": created}
-
-        result_id = int(created["id"])
-        if not wait_for_result:
-            return {"result_id": result_id, "status": "submitted"}
-
-        try:
-            rows = await client.poll_fmc_result(result_id)
-        except (FlowmonError, FlowmonConfigError) as exc:
-            raise ToolError(str(exc)) from exc
-        return {"result_id": result_id, "rows": as_list(rows)}
+        return await _submit_and_poll_fmc(
+            client, "/rest/fmc/analysis/flows", body, wait_for_result=wait_for_result
+        )
 
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     async def flowmon_query_statistics(
@@ -187,7 +207,12 @@ def register_fmc_tools(mcp: MCPServer, client: FlowmonClient) -> None:
         if show_na_values is not None:
             search["showNaValues"] = show_na_values
 
-        if limit_column is not None and limit_operator is not None and limit_value is not None:
+        limit_parts = (limit_column, limit_operator, limit_value)
+        if any(part is not None for part in limit_parts):
+            if not all(part is not None for part in limit_parts):
+                raise ToolError(
+                    "limit_column, limit_operator, and limit_value must all be provided together."
+                )
             search["limit"] = {
                 "onColumn": limit_column,
                 "operator": limit_operator,
@@ -208,21 +233,9 @@ def register_fmc_tools(mcp: MCPServer, client: FlowmonClient) -> None:
             "search": search,
             "showonly": show_only,
         }
-        created = await call_flowmon(
-            client, "POST", "/rest/fmc/analysis/statistics", json_body=body
+        return await _submit_and_poll_fmc(
+            client, "/rest/fmc/analysis/statistics", body, wait_for_result=wait_for_result
         )
-        if not isinstance(created, dict) or "id" not in created:
-            return {"raw_response": created}
-
-        result_id = int(created["id"])
-        if not wait_for_result:
-            return {"result_id": result_id, "status": "submitted"}
-
-        try:
-            rows = await client.poll_fmc_result(result_id)
-        except (FlowmonError, FlowmonConfigError) as exc:
-            raise ToolError(str(exc)) from exc
-        return {"result_id": result_id, "rows": as_list(rows)}
 
     @mcp.tool(annotations=READ_ONLY_ANNOTATIONS)
     async def flowmon_get_analysis_result(result_id: int | None = None) -> Any:

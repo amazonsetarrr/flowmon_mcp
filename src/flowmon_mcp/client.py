@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -38,9 +39,11 @@ class _OAuthToken:
     token_type: str
     refresh_token: str | None
     expires_at: float
+    skew_seconds: float = 30.0
 
-    def is_expired(self, skew_seconds: float = 30.0) -> bool:
-        return time.monotonic() >= (self.expires_at - skew_seconds)
+    def is_expired(self, skew_seconds: float | None = None) -> bool:
+        effective_skew = self.skew_seconds if skew_seconds is None else skew_seconds
+        return time.monotonic() >= (self.expires_at - effective_skew)
 
 
 class FlowmonClient:
@@ -59,6 +62,11 @@ class FlowmonClient:
         self._http: httpx.AsyncClient | None = None
         self._token: _OAuthToken | None = None
         self._auth_lock = asyncio.Lock()
+
+    @property
+    def configured_read_only(self) -> bool | None:
+        """Return explicit `read_only` from attached settings, or None if not configured yet."""
+        return self._settings.read_only if self._settings is not None else None
 
     def _get_settings(self) -> FlowmonSettings:
         if self._settings is None:
@@ -105,22 +113,55 @@ class FlowmonClient:
                 f"OAuth token endpoint returned non-JSON response: {resp.text[:200]}"
             ) from exc
 
+        if not isinstance(payload, dict):
+            raise FlowmonAuthError(
+                f"OAuth token response must be a JSON object, got {type(payload).__name__}"
+            )
+
         access_token = payload.get("access_token")
         if not access_token:
             raise FlowmonAuthError("OAuth token response missing 'access_token'")
 
-        expires_in = float(payload.get("expires_in", 600))
+        raw_expires_in = payload.get("expires_in")
+        if raw_expires_in is None:
+            expires_in = 600.0
+        else:
+            try:
+                expires_in = float(raw_expires_in)
+            except (TypeError, ValueError) as exc:
+                raise FlowmonAuthError(
+                    f"OAuth token response has invalid 'expires_in': {raw_expires_in!r}"
+                ) from exc
+            if not math.isfinite(expires_in) or expires_in <= 0:
+                raise FlowmonAuthError(
+                    f"OAuth token response has invalid 'expires_in': {raw_expires_in!r}"
+                )
+
+        skew_seconds = min(30.0, expires_in * 0.1)
         return _OAuthToken(
             access_token=str(access_token),
             token_type=str(payload.get("token_type", "bearer")),
             refresh_token=payload.get("refresh_token"),
             expires_at=time.monotonic() + expires_in,
+            skew_seconds=skew_seconds,
         )
 
-    async def _ensure_token(self, *, force_refresh: bool = False) -> _OAuthToken:
+    async def _ensure_token(
+        self,
+        *,
+        force_refresh: bool = False,
+        failed_access_token: str | None = None,
+    ) -> _OAuthToken:
         async with self._auth_lock:
-            if not force_refresh and self._token is not None and not self._token.is_expired():
-                return self._token
+            if self._token is not None and not self._token.is_expired():
+                if not force_refresh:
+                    return self._token
+                # Another coroutine already refreshed the token after our 401.
+                if (
+                    failed_access_token is not None
+                    and self._token.access_token != failed_access_token
+                ):
+                    return self._token
 
             settings = self._get_settings()
             if self._token is not None and self._token.refresh_token:
@@ -158,12 +199,17 @@ class FlowmonClient:
         headers: dict[str, str] | None = None,
     ) -> httpx.Response:
         """Execute an authenticated HTTP request with automatic OAuth2 token refresh."""
-        normalized_path = path if path.startswith("/") else f"/{path}"
+        normalized_path = _normalize_path(path)
         cleaned_params = _prepare_query_params(params)
         http = self._get_http()
+        used_access_token: str | None = None
 
         for attempt in range(2):
-            token = await self._ensure_token(force_refresh=(attempt == 1))
+            token = await self._ensure_token(
+                force_refresh=(attempt == 1),
+                failed_access_token=used_access_token,
+            )
+            used_access_token = token.access_token
             req_headers = {"Accept": "application/json"}
             if headers:
                 req_headers.update(headers)
@@ -198,15 +244,16 @@ class FlowmonClient:
         headers: dict[str, str] | None = None,
     ) -> Any:
         """Execute an authenticated request and return parsed JSON (or None on 204)."""
+        normalized_path = _normalize_path(path)
         resp = await self.request_raw(
             method,
-            path,
+            normalized_path,
             params=params,
             json_body=json_body,
             data=data,
             headers=headers,
         )
-        return self._decode_response(method.upper(), path, resp)
+        return self._decode_response(method.upper(), normalized_path, resp)
 
     async def request_with_headers(
         self,
@@ -219,15 +266,16 @@ class FlowmonClient:
         headers: dict[str, str] | None = None,
     ) -> tuple[Any, httpx.Headers]:
         """Execute an authenticated request and return `(decoded_body, response_headers)`."""
+        normalized_path = _normalize_path(path)
         resp = await self.request_raw(
             method,
-            path,
+            normalized_path,
             params=params,
             json_body=json_body,
             data=data,
             headers=headers,
         )
-        return self._decode_response(method.upper(), path, resp), resp.headers
+        return self._decode_response(method.upper(), normalized_path, resp), resp.headers
 
     def _decode_response(self, method: str, path: str, resp: httpx.Response) -> Any:
         if resp.status_code == 204:
@@ -266,26 +314,27 @@ class FlowmonClient:
             elif resp.status_code != 202:
                 return self._decode_response("GET", result_path, resp)
 
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise FlowmonAPIError(
                     408,
                     "GET",
                     result_path,
                     f"Timed out after {timeout}s waiting for FMC result {result_id}",
                 )
-            await asyncio.sleep(interval)
+            await asyncio.sleep(min(interval, remaining))
 
     async def _is_fmc_job_pending(self, result_id: int) -> bool:
-        try:
-            jobs = await self.request("GET", "/rest/fmc/analysis/results")
-        except FlowmonError:
-            return False
+        jobs = await self.request("GET", "/rest/fmc/analysis/results")
         if not isinstance(jobs, list):
             return False
+        target_id = str(result_id)
         for job in jobs:
-            if isinstance(job, dict) and job.get("id") == result_id:
-                # state == 0 typically denotes queued/running; state == 1 denotes finished.
-                return job.get("state") == 0
+            if isinstance(job, dict):
+                raw_id = job.get("id")
+                if raw_id is not None and str(raw_id) == target_id:
+                    # state == 0 typically denotes queued/running; state == 1 denotes finished.
+                    return job.get("state") == 0
         return False
 
     async def poll_ads_result(
@@ -311,14 +360,19 @@ class FlowmonClient:
             if resp.status_code != 202:
                 return self._decode_response("GET", result_path, resp), resp.headers
 
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise FlowmonAPIError(
                     408,
                     "GET",
                     result_path,
                     f"Timed out after {timeout}s waiting for ADS async result {result_id}",
                 )
-            await asyncio.sleep(interval)
+            await asyncio.sleep(min(interval, remaining))
+
+
+def _normalize_path(path: str) -> str:
+    return path if path.startswith("/") else f"/{path}"
 
 
 def _prepare_query_params(params: dict[str, Any] | None) -> dict[str, str | int | float] | None:
